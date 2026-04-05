@@ -1,0 +1,973 @@
+// ============================================================
+// Palloncino Management System — Prisma Schema
+// PostgreSQL | Version 2.1 — Auth + Attachment Relations Fixed
+// v2.0: Polymorphic FK، ChatMessageRead، DesignTask relation،
+//       InventoryItem branchId، RentalDeduction، Optimistic Locking
+// v2.1: OTP auth fields، passwordHash optional، Attachment
+//       relation names، gatewayRef @unique
+// ============================================================
+
+generator client {
+  provider      = "prisma-client-js"
+  output        = "../../../node_modules/.prisma/client"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================
+// ENUMS
+// ============================================================
+
+enum UserRole {
+  ADMIN
+  EMPLOYEE
+  DRIVER
+  DESIGNER
+  CUSTOMER
+}
+
+enum UserStatus {
+  ACTIVE
+  INACTIVE
+  SUSPENDED
+}
+
+enum OrderStatus {
+  DRAFT
+  PENDING_REVIEW
+  PENDING_QUOTATION
+  QUOTATION_SENT
+  ACCEPTED
+  REJECTED
+  CANCELLED
+  CONVERTED
+  JO_CREATION_FAILED // [إصلاح م-2] فشل إنشاء JO بعد القبول
+}
+
+enum OrderSource {
+  STORE
+  INTERNAL
+}
+
+enum OrderType {
+  STANDARD
+  CUSTOM
+  DESIGN
+}
+
+enum JobOrderStatus {
+  CREATED
+  IN_PREPARATION      // تجهيز ± تصميم جاريان أو أحدهما
+  READY_FOR_DELIVERY
+  PICKED_UP
+  IN_DELIVERY
+  DELIVERED
+  AWAITING_RENTAL_RETURN
+  COMPLETED
+  COMPLETED_WITH_DEDUCTION
+  CANCELLED
+  // ملاحظة [إصلاح م-1]: حُذفت DESIGN_PENDING
+  // الانتقال لـ READY_FOR_DELIVERY يعتمد على: كل Task = COMPLETED | SKIPPED
+}
+
+enum ExecutionType {
+  BRANCH_PICKUP
+  DELIVERY_ONLY
+  DELIVERY_INSTALL
+}
+
+enum TaskType {
+  PREPARATION
+  DESIGN
+  DELIVERY
+  MANUAL
+}
+
+enum TaskStatus {
+  PENDING
+  IN_PROGRESS
+  BLOCKED
+  COMPLETED
+  COMPLETED_BY_OTHER
+  SKIPPED
+  CANCELLED
+}
+
+enum DesignStatus {
+  DESIGN_ASSIGNED
+  IN_DESIGN
+  AWAITING_REVIEW
+  REVISION_REQUESTED
+  DESIGN_APPROVED
+  COMPLETED
+  SKIPPED
+  CANCELLED  // [إصلاح م-7] كانت مفقودة
+}
+
+enum ChecklistPhase {
+  PICKUP
+  DELIVERY
+  RENTAL_RETURN
+}
+
+enum PaymentStatus {
+  NOT_REQUIRED
+  PENDING_PAYMENT
+  PARTIALLY_PAID
+  FULLY_PAID
+  PAYMENT_FAILED
+  REFUNDED
+  PARTIALLY_REFUNDED
+}
+
+enum PaymentType {
+  DEPOSIT
+  FINAL
+  REFUND
+}
+
+enum NotificationType {
+  ORDER_STATUS_CHANGE
+  JOB_ORDER_CREATED
+  TASK_ASSIGNED
+  TASK_UPDATED
+  DELIVERY_REMINDER
+  ADMIN_BROADCAST
+  PAYMENT_STATUS
+  DESIGN_UPDATE
+  CHAT_MESSAGE
+}
+
+enum ChatRoomType {
+  GENERAL
+  TASK
+  DESIGNER_CLIENT
+}
+
+enum ActivityAction {
+  CREATE
+  UPDATE
+  DELETE
+  ACCEPT
+  REJECT
+  CANCEL
+  COMPLETE
+  SKIP
+  ASSIGN
+  REASSIGN
+  PAYMENT_RECEIVED
+  PAYMENT_FAILED
+  REFUND
+  STATUS_CHANGE
+}
+
+// [إصلاح ش-1] AttachmentOwner يبقى للتوثيق فقط — لا يُستخدم كـ FK
+enum AttachmentOwnerType {
+  ORDER
+  JOB_ORDER
+  TASK
+  CHECKLIST_ITEM
+  DESIGN_TASK
+  QUOTATION
+}
+
+// نوع مصدر عنصر الـ Checklist [إصلاح ش-5]
+enum ChecklistItemSource {
+  ORDER_ITEM
+  TASK_INVENTORY
+  MANUAL
+}
+
+// نوع حركة المخزون
+enum InventoryMovementType {
+  IN
+  OUT
+  ADJUSTMENT
+  RESERVATION    // حجز مؤقت
+  RESERVATION_CONFIRMED // تأكيد الحجز عند التسليم
+  RESERVATION_RELEASED  // إلغاء الحجز (عند إلغاء JO)
+}
+
+// ============================================================
+// CORE ENTITIES
+// ============================================================
+
+model Branch {
+  id        String   @id @default(uuid())
+  name      String
+  address   String
+  city      String   @default("جدة")
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  users          User[]
+  jobOrders      JobOrder[]
+  inventoryItems InventoryItem[] // [إصلاح ش-10] مخزون الفرع
+
+  @@map("branches")
+}
+
+model User {
+  id              String     @id @default(uuid())
+  name            String
+  phone           String     @unique
+  email           String?    @unique
+  passwordHash    String?    // [تحديث auth-1] اختياري — يسمح بالتسجيل عبر OTP فقط
+  role            UserRole
+  status          UserStatus @default(ACTIVE)
+  fcmTokens       String[]   // متعدد لدعم تسجيل الدخول من أجهزة متعددة
+  branchId        String?
+  branch          Branch?    @relation(fields: [branchId], references: [id])
+
+  // [تحديث auth-1] حقول OTP + التوثيق
+  otpCode         String?    // كود OTP مُشفَّر (hashed)
+  otpExpiry       DateTime?  // وقت انتهاء صلاحية الكود
+  otpAttempts     Int        @default(0) // عدد المحاولات الفاشلة (حماية brute-force)
+  otpLockedUntil  DateTime?  // قفل مؤقت بعد محاولات كثيرة
+  isPhoneVerified Boolean    @default(false)
+  isEmailVerified Boolean    @default(false)
+  lastLoginAt     DateTime?
+  refreshToken    String?    // Hashed refresh token — يُبطَل عند logout
+
+  createdAt       DateTime   @default(now())
+  updatedAt       DateTime   @updatedAt
+  deletedAt       DateTime?
+
+  customer                  Customer?
+  permissions               UserPermission[]
+  assignedTasks             Task[]             @relation("TaskAssignee")
+  executedTasks             Task[]             @relation("TaskExecutor")
+  activityLogs              ActivityLog[]
+  sentNotifications         Notification[]     @relation("NotificationSender")
+  receivedNotifications     Notification[]     @relation("NotificationRecipient")
+  chatMessages              ChatMessage[]
+  chatMessageReads          ChatMessageRead[]  // [إصلاح ش-3]
+  acceptedOrders            Order[]            @relation("OrderAcceptor")
+  rejectedOrders            Order[]            @relation("OrderRejector")
+  createdJobOrders          JobOrder[]         @relation("JobOrderCreator")
+  // [إصلاح ش-1] relations منفصلة لكل نوع Attachment
+  orderAttachments          OrderAttachment[]         @relation("OrderAttachmentUploader")
+  jobOrderAttachments       JobOrderAttachment[]      @relation("JOAttachmentUploader")
+  taskAttachments           TaskAttachment[]           @relation("TaskAttachmentUploader")
+  designTaskAttachments     DesignTaskAttachment[]     @relation("DesignAttachmentUploader")
+  quotationAttachments      QuotationAttachment[]      @relation("QuotationAttachmentUploader")
+  designedDesignTasks       DesignTask[]       @relation("DesignTaskDesigner")  // [إصلاح ش-9]
+  approvedDesignTasks       DesignTask[]       @relation("DesignTaskApprover")
+  taskSkippedBy             Task[]             @relation("TaskSkipper")
+  inventoryMovements        InventoryMovement[]
+  taskInventoryItems        TaskInventoryItem[] @relation("InventoryItemAdder")
+  rentalDeductions          RentalDeduction[]
+
+  @@map("users")
+}
+
+model UserPermission {
+  id         String  @id @default(uuid())
+  userId     String
+  user       User    @relation(fields: [userId], references: [id])
+  screen     String
+  canView    Boolean @default(false)
+  canCreate  Boolean @default(false)
+  canEdit    Boolean @default(false)
+  canDelete  Boolean @default(false)
+  canApprove Boolean @default(false)
+  canSkip    Boolean @default(false)
+
+  @@unique([userId, screen])
+  @@map("user_permissions")
+}
+
+model Customer {
+  id        String            @id @default(uuid())
+  userId    String            @unique
+  user      User              @relation(fields: [userId], references: [id])
+  addresses CustomerAddress[]
+  orders    Order[]
+  createdAt DateTime          @default(now())
+
+  @@map("customers")
+}
+
+model CustomerAddress {
+  id         String   @id @default(uuid())
+  customerId String
+  customer   Customer @relation(fields: [customerId], references: [id])
+  label      String
+  address    String
+  city       String
+  latitude   Float?
+  longitude  Float?
+  isDefault  Boolean  @default(false)
+  createdAt  DateTime @default(now())
+
+  orders Order[]
+
+  @@map("customer_addresses")
+}
+
+// ============================================================
+// CATALOG & INVENTORY
+// ============================================================
+
+model Category {
+  id          String        @id @default(uuid())
+  name        String
+  nameEn      String?
+  icon        String?
+  sortOrder   Int           @default(0)
+  isActive    Boolean       @default(true)
+  createdAt   DateTime      @default(now())
+
+  catalogItems CatalogItem[]
+
+  @@map("categories")
+}
+
+model CatalogItem {
+  id           String   @id @default(uuid())
+  title        String
+  titleEn      String?
+  description  String?
+  categoryId   String
+  category     Category @relation(fields: [categoryId], references: [id])
+  isRental     Boolean  @default(true)
+  price        Decimal  @db.Decimal(10, 2)
+  depositPrice Decimal? @db.Decimal(10, 2)
+  images       String[]
+  isActive     Boolean  @default(true)
+  sortOrder    Int      @default(0)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  deletedAt    DateTime?
+
+  templateItems TemplateItem[]
+  orderItems    OrderItem[]
+
+  @@map("catalog_items")
+}
+
+model Template {
+  id              String   @id @default(uuid())
+  title           String
+  titleEn         String?
+  description     String?
+  occasion        String
+  priceBeforeDisc Decimal  @db.Decimal(10, 2)
+  priceAfterDisc  Decimal  @db.Decimal(10, 2)
+  hasRentals      Boolean  @default(false) // [إصلاح ش-11] محسوب من items
+  coverImage      String?
+  images          String[]
+  isActive        Boolean  @default(true)
+  sortOrder       Int      @default(0)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  deletedAt       DateTime?
+
+  items      TemplateItem[]
+  orderItems OrderItem[]
+
+  @@map("templates")
+}
+
+model TemplateItem {
+  id            String      @id @default(uuid())
+  templateId    String
+  template      Template    @relation(fields: [templateId], references: [id])
+  catalogItemId String
+  catalogItem   CatalogItem @relation(fields: [catalogItemId], references: [id])
+  quantity      Int         @default(1)
+  notes         String?
+
+  @@unique([templateId, catalogItemId])
+  @@map("template_items")
+}
+
+model InventoryItem {
+  id            String   @id @default(uuid())
+  title         String
+  titleEn       String?
+  sku           String?
+  description   String?
+  purchasePrice Decimal  @db.Decimal(10, 2)
+  salePrice     Decimal  @db.Decimal(10, 2)
+  quantity      Int      @default(0)
+  reservedQty   Int      @default(0) // [إصلاح ب-1] كمية محجوزة
+  minQuantity   Int      @default(0)
+  unit          String   @default("قطعة")
+  isActive      Boolean  @default(true)
+  branchId      String?  // [إصلاح ش-10] كل فرع له مخزونه
+  branch        Branch?  @relation(fields: [branchId], references: [id])
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  deletedAt     DateTime?
+
+  taskInventoryItems TaskInventoryItem[]
+  movements          InventoryMovement[]
+
+  @@unique([sku, branchId]) // SKU فريد لكل فرع
+  @@map("inventory_items")
+}
+
+model InventoryMovement {
+  id                  String                @id @default(uuid())
+  inventoryItemId     String
+  inventoryItem       InventoryItem         @relation(fields: [inventoryItemId], references: [id])
+  type                InventoryMovementType
+  quantity            Int
+  reason              String?
+  taskId              String?
+  jobOrderId          String?
+  // [إصلاح ش-4] ربط مباشر بـ TaskInventoryItem
+  taskInventoryItemId String?               @unique
+  taskInventoryItem   TaskInventoryItem?    @relation(fields: [taskInventoryItemId], references: [id])
+  performedById       String
+  performedBy         User                  @relation(fields: [performedById], references: [id])
+  createdAt           DateTime              @default(now())
+
+  @@map("inventory_movements")
+}
+
+// ============================================================
+// ORDERS
+// ============================================================
+
+model Order {
+  id              String        @id @default(uuid())
+  orderNumber     String        @unique
+  customerId      String
+  customer        Customer      @relation(fields: [customerId], references: [id])
+  status          OrderStatus   @default(PENDING_REVIEW)
+  source          OrderSource   @default(STORE)
+  type            OrderType     @default(STANDARD)
+  addressId       String?
+  address         CustomerAddress? @relation(fields: [addressId], references: [id])
+  deliveryAddress String?
+  scheduledAt     DateTime?
+  notes           String?
+  customerNotes   String?
+  adminNotes      String?
+  designPrice     Decimal?      @db.Decimal(10, 2) // [إصلاح ش-6] سعر التصميم
+  subtotal        Decimal       @db.Decimal(10, 2) @default(0)
+  discount        Decimal       @db.Decimal(10, 2) @default(0)
+  total           Decimal       @db.Decimal(10, 2) @default(0)
+  paymentStatus   PaymentStatus @default(PENDING_PAYMENT)
+  paidAmount      Decimal       @db.Decimal(10, 2) @default(0)
+  rejectionReason String?
+  joCreationError String?       // [إصلاح م-2] سبب فشل إنشاء JO
+  joCreationRetries Int         @default(0) // [إصلاح م-2] عدد المحاولات
+  acceptedById    String?
+  acceptedBy      User?         @relation("OrderAcceptor", fields: [acceptedById], references: [id])
+  rejectedById    String?
+  rejectedBy      User?         @relation("OrderRejector", fields: [rejectedById], references: [id])
+  acceptedAt      DateTime?
+  rejectedAt      DateTime?
+  version         Int           @default(0) // [إصلاح] Optimistic Locking
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+  deletedAt       DateTime?
+
+  items        OrderItem[]
+  quotations   Quotation[]
+  jobOrders    JobOrder[]
+  payments     Payment[]
+
+  attachments  OrderAttachment[]
+
+  @@map("orders")
+}
+
+model OrderItem {
+  id            String       @id @default(uuid())
+  orderId       String
+  order         Order        @relation(fields: [orderId], references: [id])
+  catalogItemId String?
+  catalogItem   CatalogItem? @relation(fields: [catalogItemId], references: [id])
+  templateId    String?
+  template      Template?    @relation(fields: [templateId], references: [id])
+  title         String
+  quantity      Int          @default(1)
+  unitPrice     Decimal      @db.Decimal(10, 2)
+  totalPrice    Decimal      @db.Decimal(10, 2)
+  isRental      Boolean      @default(false)
+  notes         String?
+
+  checklistItems ChecklistItem[] // [إصلاح ش-5] ربط بـ Checklist
+
+  @@map("order_items")
+}
+
+model Quotation {
+  id          String   @id @default(uuid())
+  orderId     String
+  order       Order    @relation(fields: [orderId], references: [id])
+  title       String?  @default("عرض سعر")
+  notes       String?
+  validUntil  DateTime?
+  subtotal    Decimal  @db.Decimal(10, 2) @default(0)
+  discount    Decimal  @db.Decimal(10, 2) @default(0)
+  total       Decimal  @db.Decimal(10, 2) @default(0)
+  isFinal     Boolean  @default(false)
+  createdById String
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  lines       QuotationLine[]
+  attachments QuotationAttachment[]
+
+  @@map("quotations")
+}
+
+model QuotationLine {
+  id          String    @id @default(uuid())
+  quotationId String
+  quotation   Quotation @relation(fields: [quotationId], references: [id])
+  title       String
+  description String?
+  quantity    Int       @default(1)
+  unitPrice   Decimal   @db.Decimal(10, 2)
+  totalPrice  Decimal   @db.Decimal(10, 2)
+  sortOrder   Int       @default(0)
+
+  @@map("quotation_lines")
+}
+
+model Payment {
+  id              String        @id @default(uuid())
+  orderId         String
+  order           Order         @relation(fields: [orderId], references: [id])
+  amount          Decimal       @db.Decimal(10, 2)
+  status          PaymentStatus @default(PENDING_PAYMENT)
+  type            PaymentType
+  gateway         String        @default("moyasar")
+  gatewayRef      String?   @unique // [إصلاح ح-2] منع webhook duplicates
+  gatewayResponse Json?
+  webhookVerified Boolean       @default(false) // [إصلاح api-3] تتبع HMAC
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  @@map("payments")
+}
+
+// ============================================================
+// JOB ORDERS & TASKS
+// ============================================================
+
+model JobOrder {
+  id              String         @id @default(uuid())
+  joNumber        String         @unique
+  orderId         String?
+  order           Order?         @relation(fields: [orderId], references: [id])
+  branchId        String?
+  branch          Branch?        @relation(fields: [branchId], references: [id])
+  status          JobOrderStatus @default(CREATED)
+  executionType   ExecutionType
+  scheduledAt     DateTime
+  hasCustomDesign Boolean        @default(false)
+  hasRentals      Boolean        @default(false)  // محسوب من OrderItems عند الإنشاء
+  notes           String?
+  adminNotes      String?
+  createdById     String
+  createdBy       User           @relation("JobOrderCreator", fields: [createdById], references: [id])
+  version         Int            @default(0) // [إصلاح] Optimistic Locking
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+  deletedAt       DateTime?
+
+  tasks            Task[]
+  checklistItems   ChecklistItem[]
+  designTask       DesignTask?
+  chatRooms        ChatRoom[]
+
+  attachments      JobOrderAttachment[]
+  rentalDeductions RentalDeduction[]     // [إصلاح ش-7] جدول منفصل
+  scheduledJobs    ScheduledJob[]        // [إصلاح ب-6] للإشعارات المجدولة
+
+  @@map("job_orders")
+}
+
+model Task {
+  id            String     @id @default(uuid())
+  jobOrderId    String
+  jobOrder      JobOrder   @relation(fields: [jobOrderId], references: [id])
+  type          TaskType
+  title         String
+  description   String?
+  status        TaskStatus @default(PENDING)
+  assignedToId  String?
+  assignedTo    User?      @relation("TaskAssignee", fields: [assignedToId], references: [id])
+  executedById  String?
+  executedBy    User?      @relation("TaskExecutor", fields: [executedById], references: [id])
+  scheduledAt   DateTime?
+  completedAt   DateTime?
+  skippedAt     DateTime?
+  skipReason    String?
+  skipById      String?
+  skipBy        User?      @relation("TaskSkipper", fields: [skipById], references: [id])
+  notes         String?
+  sortOrder     Int        @default(0)
+  // [إصلاح] Task التوصيل تعتمد على IDs مهام التجهيز والتصميم
+  dependsOnIds  String[]   @default([])
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
+
+  subTasks       SubTask[]
+  chatRoom       ChatRoom?
+
+  inventoryItems TaskInventoryItem[]
+  attachments    TaskAttachment[]
+
+  @@map("tasks")
+}
+
+model SubTask {
+  id        String    @id @default(uuid())
+  taskId    String
+  task      Task      @relation(fields: [taskId], references: [id])
+  title     String
+  isDone    Boolean   @default(false)
+  doneById  String?
+  doneAt    DateTime?
+  sortOrder Int       @default(0)
+  createdAt DateTime  @default(now())
+
+  @@map("sub_tasks")
+}
+
+model TaskInventoryItem {
+  id              String        @id @default(uuid())
+  taskId          String
+  task            Task          @relation(fields: [taskId], references: [id])
+  inventoryItemId String
+  inventoryItem   InventoryItem @relation(fields: [inventoryItemId], references: [id])
+  quantity        Int
+  unitCost        Decimal       @db.Decimal(10, 2)
+  addedById       String
+  addedBy         User          @relation("InventoryItemAdder", fields: [addedById], references: [id])
+  addedAt         DateTime      @default(now())
+  notes           String?
+  // [إصلاح ب-1] حالة الحجز
+  reservationStatus String      @default("RESERVED")
+  // RESERVED → CONFIRMED (عند التسليم) | RELEASED (عند الإلغاء)
+  confirmedAt     DateTime?
+  releasedAt      DateTime?
+
+  // [إصلاح ش-4] ربط عكسي بـ InventoryMovement
+  inventoryMovement InventoryMovement?
+
+  @@map("task_inventory_items")
+}
+
+// ============================================================
+// CHECKLISTS
+// ============================================================
+
+model ChecklistItem {
+  id           String              @id @default(uuid())
+  jobOrderId   String
+  jobOrder     JobOrder            @relation(fields: [jobOrderId], references: [id])
+  phase        ChecklistPhase
+  title        String
+  isRental     Boolean             @default(false)
+  quantity     Int                 @default(1)
+  isChecked    Boolean             @default(false)
+  checkedById  String?
+  checkedAt    DateTime?
+  proofImages  String[]            @default([]) // [إصلاح] متعدد
+  notes        String?
+  sortOrder    Int                 @default(0)
+  // [إصلاح ش-5] مصدر العنصر
+  sourceType   ChecklistItemSource @default(MANUAL)
+  sourceId     String?             // OrderItem.id أو TaskInventoryItem.id
+  orderItemId  String?
+  orderItem    OrderItem?          @relation(fields: [orderItemId], references: [id])
+  createdAt    DateTime            @default(now())
+
+  @@map("checklist_items")
+}
+
+// ============================================================
+// DESIGN MODULE
+// ============================================================
+
+model DesignTask {
+  id            String       @id @default(uuid())
+  jobOrderId    String       @unique
+  jobOrder      JobOrder     @relation(fields: [jobOrderId], references: [id])
+  status        DesignStatus @default(DESIGN_ASSIGNED)
+  designerId    String?
+  designer      User?        @relation("DesignTaskDesigner", fields: [designerId], references: [id]) // [إصلاح ش-9]
+  designerNotes String?
+  clientNotes   String?
+  revisionCount Int          @default(0)
+  approvedById  String?
+  approvedBy    User?        @relation("DesignTaskApprover", fields: [approvedById], references: [id])
+  approvedAt    DateTime?
+  completedAt   DateTime?
+  skippedAt     DateTime?
+  skipReason    String?
+  cancelledAt   DateTime?    // [إصلاح م-7] دعم CANCELLED
+  cancelReason  String?
+  chatRoomId    String?      @unique
+  chatRoom      ChatRoom?    @relation(fields: [chatRoomId], references: [id])
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
+
+  proposals   DesignProposal[]
+  attachments DesignTaskAttachment[]
+
+  @@map("design_tasks")
+}
+
+model DesignProposal {
+  id           String     @id @default(uuid())
+  designTaskId String
+  designTask   DesignTask @relation(fields: [designTaskId], references: [id])
+  title        String?
+  description  String?
+  files        String[]
+  uploadedById String
+  revisionNote String?
+  createdAt    DateTime   @default(now())
+
+  @@map("design_proposals")
+}
+
+// [إصلاح ش-7] جدول خصومات المؤجرات المستقل
+model RentalDeduction {
+  id           String   @id @default(uuid())
+  jobOrderId   String
+  jobOrder     JobOrder @relation(fields: [jobOrderId], references: [id])
+  itemName     String
+  quantity     Int      @default(1)
+  unitPrice    Decimal  @db.Decimal(10, 2)
+  totalAmount  Decimal  @db.Decimal(10, 2)
+  reason       String
+  recordedById String
+  recordedBy   User     @relation(fields: [recordedById], references: [id])
+  createdAt    DateTime @default(now())
+
+  @@map("rental_deductions")
+}
+
+// ============================================================
+// CHAT
+// ============================================================
+
+model ChatRoom {
+  id         String       @id @default(uuid())
+  type       ChatRoomType
+  jobOrderId String?
+  jobOrder   JobOrder?    @relation(fields: [jobOrderId], references: [id])
+  taskId     String?      @unique
+  task       Task?        @relation(fields: [taskId], references: [id])
+  createdAt  DateTime     @default(now())
+
+  messages    ChatMessage[]
+  designTasks DesignTask[]
+
+  @@map("chat_rooms")
+}
+
+model ChatMessage {
+  id                  String   @id @default(uuid())
+  roomId              String
+  room                ChatRoom @relation(fields: [roomId], references: [id])
+  senderId            String
+  sender              User     @relation(fields: [senderId], references: [id])
+  text                String?
+  imageUrls           String[] @default([]) // [إصلاح ش-12] متعدد
+  mentionedJobOrderId String?
+  createdAt           DateTime @default(now())
+  deletedAt           DateTime?
+
+  // [إصلاح ش-3] قراءات منفصلة لكل مستخدم
+  reads ChatMessageRead[]
+
+  @@map("chat_messages")
+}
+
+// [إصلاح ش-3] جدول قراءات الرسائل
+model ChatMessageRead {
+  id        String      @id @default(uuid())
+  messageId String
+  message   ChatMessage @relation(fields: [messageId], references: [id])
+  userId    String
+  user      User        @relation(fields: [userId], references: [id])
+  readAt    DateTime    @default(now())
+
+  @@unique([messageId, userId])
+  @@map("chat_message_reads")
+}
+
+// ============================================================
+// NOTIFICATIONS
+// ============================================================
+
+model Notification {
+  id          String           @id @default(uuid())
+  recipientId String
+  recipient   User             @relation("NotificationRecipient", fields: [recipientId], references: [id])
+  senderId    String?
+  sender      User?            @relation("NotificationSender", fields: [senderId], references: [id])
+  title       String
+  body        String
+  type        NotificationType
+  imageUrl    String?
+  entityType  String?
+  entityId    String?
+  isRead      Boolean          @default(false)
+  readAt      DateTime?
+  scheduledAt DateTime?
+  sentAt      DateTime?
+  createdAt   DateTime         @default(now())
+
+  @@map("notifications")
+}
+
+// ============================================================
+// ATTACHMENTS — [إصلاح ش-1] جداول منفصلة لكل نوع
+// ============================================================
+
+model OrderAttachment {
+  id           String   @id @default(uuid())
+  orderId      String
+  order        Order    @relation(fields: [orderId], references: [id])
+  fileUrl      String
+  fileName     String?
+  mimeType     String?
+  sizeBytes    Int?
+  uploadedById String
+  uploadedBy   User     @relation("OrderAttachmentUploader", fields: [uploadedById], references: [id])
+  createdAt    DateTime @default(now())
+
+  @@map("order_attachments")
+}
+
+model JobOrderAttachment {
+  id           String   @id @default(uuid())
+  jobOrderId   String
+  jobOrder     JobOrder @relation(fields: [jobOrderId], references: [id])
+  fileUrl      String
+  fileName     String?
+  mimeType     String?
+  sizeBytes    Int?
+  uploadedById String
+  uploadedBy   User     @relation("JOAttachmentUploader", fields: [uploadedById], references: [id])
+  createdAt    DateTime @default(now())
+
+  @@map("job_order_attachments")
+}
+
+model TaskAttachment {
+  id           String   @id @default(uuid())
+  taskId       String
+  task         Task     @relation(fields: [taskId], references: [id])
+  fileUrl      String
+  fileName     String?
+  mimeType     String?
+  sizeBytes    Int?
+  uploadedById String
+  uploadedBy   User     @relation("TaskAttachmentUploader", fields: [uploadedById], references: [id])
+  createdAt    DateTime @default(now())
+
+  @@map("task_attachments")
+}
+
+model DesignTaskAttachment {
+  id           String     @id @default(uuid())
+  designTaskId String
+  designTask   DesignTask @relation(fields: [designTaskId], references: [id])
+  fileUrl      String
+  fileName     String?
+  mimeType     String?
+  sizeBytes    Int?
+  uploadedById String
+  uploadedBy   User       @relation("DesignAttachmentUploader", fields: [uploadedById], references: [id])
+  createdAt    DateTime   @default(now())
+
+  @@map("design_task_attachments")
+}
+
+model QuotationAttachment {
+  id           String    @id @default(uuid())
+  quotationId  String
+  quotation    Quotation @relation(fields: [quotationId], references: [id])
+  fileUrl      String
+  fileName     String?
+  mimeType     String?
+  sizeBytes    Int?
+  uploadedById String
+  uploadedBy   User      @relation("QuotationAttachmentUploader", fields: [uploadedById], references: [id])
+  createdAt    DateTime  @default(now())
+
+  @@map("quotation_attachments")
+}
+
+// ============================================================
+// ACTIVITY LOG — [إصلاح ش-2] بلا direct Prisma relations
+// ============================================================
+
+model ActivityLog {
+  id         String         @id @default(uuid())
+  actorId    String?
+  actor      User?          @relation(fields: [actorId], references: [id])
+  action     ActivityAction
+  entityType String         // "order" | "job_order" | "task" | "design_task" | ...
+  entityId   String         // UUID — بدون FK constraints
+  oldValue   Json?
+  newValue   Json?
+  metadata   Json?
+  ipAddress  String?
+  userAgent  String?
+  createdAt  DateTime       @default(now())
+
+  // ملاحظة: لا يوجد @relation لـ Order/JobOrder/Task هنا
+  // الاستعلام يتم عبر: WHERE entityType = 'order' AND entityId = ?
+  // هذا تصميم مقصود لـ Append-only Audit Log
+
+  @@index([entityType, entityId])
+  @@index([actorId])
+  @@index([createdAt])
+  @@map("activity_logs")
+}
+
+// ============================================================
+// SCHEDULED JOBS — [إصلاح ب-6] تتبع الإشعارات المجدولة
+// ============================================================
+
+model ScheduledJob {
+  id          String    @id @default(uuid())
+  jobOrderId  String
+  jobOrder    JobOrder  @relation(fields: [jobOrderId], references: [id])
+  type        String    // "REMINDER_24H" | "REMINDER_3H" | "REMINDER_1H"
+  bullJobId   String?   // Bull Queue Job ID للإلغاء
+  scheduledAt DateTime
+  isCancelled Boolean   @default(false)
+  cancelledAt DateTime?
+  createdAt   DateTime  @default(now())
+
+  @@map("scheduled_jobs")
+}
+
+// ============================================================
+// BANNERS
+// ============================================================
+
+model Banner {
+  id        String    @id @default(uuid())
+  title     String?
+  imageUrl  String
+  linkUrl   String?
+  isActive  Boolean   @default(true)
+  sortOrder Int       @default(0)
+  startsAt  DateTime?
+  endsAt    DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  @@map("banners")
+}
